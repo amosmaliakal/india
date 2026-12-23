@@ -1,0 +1,382 @@
+// Top-bar reports: click a national stat (population, a yield, literacy) for a dropdown with its definition, what it is
+// made of, and state / city leaderboards. The first half is pure data (statDefs, buildReport), the second half renders.
+import { compact, esc, int, pct } from "../format.js";
+import { icon, glyph } from "./icon.js";
+import { WORK_ICON } from "./infoPanel.js";
+
+export const METRO_MIN = 250000; // cities in per-person and share rankings
+const TOP = 8;
+// A related map lens, and the advisor that explores the report further.
+const LENS_FOR = { population: "density", food: "farm", production: "farm", gold: "assets", science: "graduates", culture: "artisan", literacy: "literacy" };
+const ADVISOR_FOR = {
+  population: [{ id: "people", label: "People" }], food: [{ id: "work", label: "Work" }, { id: "land", label: "Land" }], production: [{ id: "work", label: "Work" }, { id: "energy", label: "Energy & Resources" }],
+  gold: [{ id: "homes", label: "Homes" }], science: [{ id: "knowledge", label: "Knowledge" }], culture: [{ id: "work", label: "Work" }, { id: "wonders", label: "Wonders" }], literacy: [{ id: "knowledge", label: "Knowledge" }],
+};
+const advisorApp = () => (typeof window !== "undefined" && window.__app?.hasMode?.("advisor") ? window.__app : null);
+const fin = Number.isFinite;
+const ratio = (a, b) => (fin(a) && fin(b) && b > 0 ? a / b : null);
+export const count3 = (n) => compact(n);
+export const fmtStat = (def, v) => (!fin(v) ? "–" : def.unit === "rate" ? pct(v) : compact(v));
+
+export function statDefs(nation) {
+  const n = nation?.nation || {}, source = nation?.vintage || "";
+  return [
+    { key: "population", label: "Population", name: "Population", color: "#e8dcc0", iconId: "pop", emoji: "", unit: "people", description: "Everyone counted in the Census of 2011.", source, value: n.population ?? null },
+    ...(nation?.yields || []).map((y) => ({ key: y.key, label: y.label, name: y.label, color: y.color, yield: y, unit: y.unit, description: y.description || "", source, value: n.yields?.[y.key] ?? null })),
+    { key: "literacy", label: "Literacy", name: "Literacy", color: "#e8dcc0", iconId: "l-bachelors", emoji: "", unit: "rate", description: "Share of all people who can read and write, children included. The official rate, 74%, leaves out children under 7.", source, value: n.literacy ?? null },
+  ];
+}
+
+function areas(states, cities) {
+  return {
+    st: (states || []).map((o, i) => ({ kind: "state", ref: i, name: o.name, sub: "", o })),
+    metros: (cities || []).map((c) => ({ kind: "city", ref: c.id, name: c.name, sub: (c.states || []).join("–"), o: c })),
+  };
+}
+function rank(list, valueOf, { asc = false, min = 0, fmt = compact, exact = int, subOf = null } = {}) {
+  return list.filter((r) => !min || r.o.region_pop >= min).map((r) => ({ r, v: valueOf(r.o) })).filter((x) => fin(x.v))
+    .sort((a, b) => (asc ? a.v - b.v : b.v - a.v)).slice(0, TOP)
+    .map(({ r, v }, i) => ({ rank: i + 1, kind: r.kind, ref: r.ref, name: r.name, sub: subOf ? subOf(r.o) : r.sub, value: v, text: fmt(v), exact: exact(v) }));
+}
+
+/** The report for one stat, as plain data (see barsHtml and boardHtml for how each part is drawn). */
+export function buildReport(key, { nation, states, cities, lenses } = {}) {
+  const def = statDefs(nation).find((d) => d.key === key);
+  if (!def) return null;
+  const n = nation.nation, { st, metros } = areas(states, cities);
+  const rep = { key, def, total: def.value, totalText: fmtStat(def, def.value), context: [], definition: def.description, source: def.source, breakdown: null, boards: { note: "", statesNote: "", modes: [] }, lens: null, scope: { label: "States & UTs", note: "" } };
+  const lens = lenses?.find((l) => l.id === LENS_FOR[key]);
+  if (lens) rep.lens = { id: lens.id, name: lens.name, unit: lens.unit || "", vintage: "" };
+  const board = (id, label, f, o = {}, hint = "") => rep.boards.modes.push({ id, label, hint, states: rank(st, f, { ...o, min: 0 }), metros: rank(metros, f, o) });
+  const p = { fmt: pct, exact: (v) => pct(v, 2) }, big = `Cities are ranked among regions of ${compact(METRO_MIN)}+ people.`;
+  const bar = (label, value, text, sub = "", iconId = null) => ({ label, full: label, iconId, emoji: "", value, text, sub });
+  if (key === "population") {
+    rep.context.push(`${int(n.sex_ratio)} women per 1,000 men`, `${pct(n.under30, 0)} were under 30`);
+    rep.breakdown = { title: "Largest states", groups: [{ rows: rank(st, (o) => o.population).map((x) => bar(x.name, x.value, x.text, pct(x.value / n.population))) }] };
+    board("abs", "Largest", (o) => o.population); board("rel", "Most crowded", (o) => o.density, { fmt: (v) => `${int(v)} /km²`, min: 1 }, "People per km². Cities are measured over their home district.");
+  } else if (key === "literacy") {
+    rep.context.push(`Men ${pct(n.lit_m_rate ?? null)}`, `Women ${pct(n.lit_f_rate ?? null)}`);
+    if (!fin(n.lit_m_rate)) rep.context = [`Men are ${(n.lit_gap * 100).toFixed(1)} points ahead of women`];
+    const s2 = [...st].sort((a, b) => b.o.literacy - a.o.literacy), row = (x) => bar(x.name, x.o.literacy, pct(x.o.literacy));
+    rep.breakdown = { title: "Spread", groups: [{ rows: [{ ...bar("India", n.literacy, pct(n.literacy)), strong: true }] }, { title: "Highest", rows: s2.slice(0, 3).map(row) }, { title: "Lowest", rows: s2.slice(-3).reverse().map(row) }] };
+    board("abs", "Highest", (o) => o.literacy, { ...p, min: METRO_MIN }, big); board("rel", "Lowest", (o) => o.literacy, { ...p, asc: true, min: METRO_MIN }, big);
+  } else {
+    const base = key === "gold" ? "households" : key === "science" ? "region_pop" : "employed", noun = { households: "homes", region_pop: "people", employed: "workers" }[base];
+    const y = (o) => o.yields?.[key], share = (o) => ratio(y(o), o[base]);
+    rep.context.push(`${pct(share(n))} of India's ${compact(n[base])} ${noun}`);
+    const inds = def.yield.industries || [];
+    if (inds.length > 1) rep.breakdown = { title: "Who they are", groups: [{ rows: inds.map((k) => bar(nation.industries[k], n.jobs[k], compact(n.jobs[k]), `${pct(n.jobs[k] / n.employed)} of workers`, WORK_ICON[k])) }] };
+    else rep.breakdown = { title: "Largest states", groups: [{ rows: rank(st, y).map((x) => bar(x.name, x.value, x.text, pct(x.value / n.yields[key]))) }] };
+    board("abs", "Most", y); board("rel", "Highest share", share, { ...p, min: METRO_MIN }, `Share of ${noun}. ${big}`);
+  }
+  return rep;
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// DOM
+
+const defIcon = (def, size) => (def.yield ? glyph(def.yield, size) : icon(def.iconId, def.emoji, { size }));
+
+function barsHtml(bd, expanded) {
+  const all = bd.groups.flatMap((g) => g.rows);
+  const max = Math.max(0, ...all.map((r) => Math.abs(r.value)));
+  let shown = 0;
+  const limit = bd.collapseAfter && !expanded ? bd.collapseAfter : Infinity;
+  const groups = bd.groups
+    .map((g) => {
+      const rows = g.rows
+        .filter(() => shown++ < limit)
+        .map((r) => {
+          const w = max > 0 ? (Math.abs(r.value) / max) * 100 : 0;
+          const ic = r.iconId || r.emoji ? `<span class="yr-bic" aria-hidden="true">${icon(r.iconId, r.emoji, { size: 15 })}</span>` : "";
+          const tip = [r.full || r.label, r.sub, r.text].filter(Boolean).join(" · ");
+          return `<div class="yr-bar${r.strong ? " strong" : ""}${ic ? "" : " noic"}" title="${esc(tip)}">
+            ${ic}<span class="yr-bl">${esc(r.label)}${r.sub ? ` <span class="muted">${esc(r.sub)}</span>` : ""}</span>
+            <span class="yr-bv${r.tone ? " " + r.tone : ""}">${esc(r.text)}</span>
+            <span class="yr-track"><i class="${r.tone || ""}" style="width:${w.toFixed(1)}%"></i></span></div>`;
+        })
+        .join("");
+      if (!rows) return "";
+      return `${g.title ? `<h4>${esc(g.title)}</h4>` : ""}${rows}`;
+    })
+    .join("");
+  const more = bd.collapseAfter && all.length > bd.collapseAfter
+    ? `<button class="yr-more" data-more aria-expanded="${expanded}">${expanded ? "Show fewer" : `Show all ${all.length}`}</button>` : "";
+  return groups + more;
+}
+
+function boardHtml(rows) {
+  if (!rows?.length) return `<p class="muted yr-empty">No data.</p>`;
+  const max = Math.max(0, ...rows.map((r) => Math.abs(r.value)));
+  return `<ol class="yr-list">${rows
+    .map((r) => {
+      const w = max > 0 ? (Math.abs(r.value) / max) * 100 : 0;
+      const tip = `Open ${r.name}${r.exact && r.exact !== r.text ? ` (${r.exact})` : ""}`;
+      return `<li><button class="yr-row" data-kind="${r.kind}" data-ref="${esc(r.ref)}" title="${esc(tip)}">
+        <span class="yr-rk">${r.rank}</span>
+        <span class="yr-nm">${esc(r.name)}${r.sub ? ` <span class="muted">${esc(r.sub)}</span>` : ""}</span>
+        <span class="yr-v">${esc(r.text)}</span>
+        <span class="yr-track"><i style="width:${w.toFixed(1)}%"></i></span></button></li>`;
+    })
+    .join("")}</ol>`;
+}
+
+/**
+ * Wire the top-bar buttons (rendered by topbar.js with data-report="<key>") to the dropdown #yield-report.
+ * opts: {nation, states, cities, lenses (array), lensVintage, onState(index), onCity(city), onLens(lensId)}
+ */
+export function initYieldReports(opts) {
+  const bar = document.getElementById("yields");
+  const pop = document.getElementById("yield-report");
+  const none = { open() {}, close() {}, toggle() {}, get isOpen() { return false; }, build: () => null };
+  if (!bar || !pop) return none;
+  const data = { nation: opts.nation, states: opts.states, cities: opts.cities, lenses: opts.lenses, lensVintage: opts.lensVintage };
+  const cityById = new Map((opts.cities || []).map((c) => [String(c.id), c]));
+  const cache = new Map();
+  const build = (key) => {
+    if (!cache.has(key)) cache.set(key, buildReport(key, data));
+    return cache.get(key);
+  };
+  let current = null; // {key, btn, rep}
+  let tab = opts.states?.length ? "states" : "metros"; // remembered across reports
+  let mode = "abs";
+  let expanded = false;
+
+  const buttons = () => [...bar.querySelectorAll("[data-report]")];
+  const isMobile = () => matchMedia("(max-width: 700px)").matches;
+
+  function position() {
+    if (!current) return;
+    const top = document.getElementById("topbar")?.getBoundingClientRect().bottom ?? 40;
+    pop.style.top = Math.round(top) + (isMobile() ? 0 : 6) + "px";
+    if (isMobile()) {
+      pop.style.left = "";
+      return;
+    }
+    const r = current.btn.getBoundingClientRect();
+    const w = pop.offsetWidth || 440;
+    const left = Math.max(8, Math.min(innerWidth - w - 8, r.left - 14));
+    pop.style.left = Math.round(left) + "px";
+  }
+
+  function render() {
+    const { rep } = current;
+    const def = rep.def;
+    const modes = rep.boards.modes;
+    if (!modes.some((m) => m.id === mode)) mode = modes[0]?.id || "abs";
+    const m = modes.find((x) => x.id === mode);
+    const hasStates = modes.some((x) => x.states.length), hasMetros = modes.some((x) => x.metros.length);
+    if (tab === "states" && !hasStates && hasMetros) tab = "metros";
+    pop.style.setProperty("--yc", def.color || "var(--gold-bright)");
+    pop.innerHTML = `
+      <div class="yr-head">
+        <span class="yr-ic" style="color:${esc(def.color)}">${defIcon(def, 26)}</span>
+        <div class="yr-titles"><div class="yr-kind">National report</div><h2 id="yr-title">${esc(def.name)}</h2></div>
+        <button class="icon-btn yr-close" aria-label="Close report (Esc)" title="Close (Esc)">${icon("close", "✕", { size: 12 })}</button>
+      </div>
+      <div class="yr-total"><b style="color:${esc(def.color)}">${esc(rep.totalText)}</b>
+        ${rep.context.length ? `<ul class="yr-ctx">${rep.context.map((c) => `<li>${esc(c)}</li>`).join("")}</ul>` : ""}</div>
+      ${rep.definition ? `<p class="yr-def">${esc(rep.definition)}</p>` : ""}
+      ${rep.source ? `<div class="yr-src">Source: ${esc(rep.source)}</div>` : ""}
+      ${rep.breakdown ? `<section class="yr-sec"><h3>${esc(rep.breakdown.title)}</h3>
+        ${rep.breakdown.note ? `<p class="yr-note">${esc(rep.breakdown.note)}</p>` : ""}
+        <div class="yr-bars">${barsHtml(rep.breakdown, expanded)}</div></section>` : ""}
+      ${modes.length ? `<section class="yr-sec"><h3>Leaderboards</h3>
+        <div class="yr-controls">
+          <div class="yr-tabs" role="tablist" aria-label="Areas">
+            <button role="tab" id="yr-tab-states" data-tab="states" aria-controls="yr-board" aria-selected="${tab === "states"}" tabindex="${tab === "states" ? 0 : -1}" ${hasStates ? "" : "disabled"}>States</button>
+            <button role="tab" id="yr-tab-metros" data-tab="metros" aria-controls="yr-board" aria-selected="${tab === "metros"}" tabindex="${tab === "metros" ? 0 : -1}" ${hasMetros ? "" : "disabled"}>Cities</button>
+          </div>
+          ${modes.length > 1 ? `<div class="yr-modes" role="group" aria-label="Ranking">${modes
+            .map((x) => `<button data-mode="${x.id}" aria-pressed="${x.id === mode}">${esc(x.label)}</button>`).join("")}</div>` : ""}
+        </div>
+        <p class="yr-note yr-hint">${esc(hintText(m))}</p>
+        <div id="yr-board" role="tabpanel" aria-labelledby="yr-tab-${tab}">${boardHtml(m?.[tab])}</div></section>` : ""}
+      ${rep.lens ? `<div class="yr-foot"><p class="yr-note yr-lens-note">The same subject, hex by hex.</p>
+        <button class="btn yr-lens" data-lens="${esc(rep.lens.id)}">${icon("layers", "🗺️", { size: 14 })}Show on the map: ${esc(rep.lens.name)}</button></div>` : ""}
+      ${advisorButtons(rep.key)}`;
+  }
+
+  // "Open advisor" buttons (ext/advisors): a full dashboard on the report's subject.
+  function advisorButtons(key) {
+    const list = advisorApp() ? ADVISOR_FOR[key] || [] : [];
+    if (!list.length) return "";
+    return `<div class="yr-foot yr-adv">${list.map((a) => `<button class="btn yr-advisor" data-advisor="${esc(a.id)}"${a.industry ? ` data-industry="${esc(a.industry)}"` : ""}
+      title="Open the ${esc(a.label.replace(/ \(.*\)$/, ""))} advisor: charts, tables and the map linked together">${icon("g-people", "👥", { size: 14 })}Open advisor: ${esc(a.label)}</button>`).join("")}</div>`;
+  }
+
+  // The ranking's hint, plus (on the States tab) which states are ranked.
+  function hintText(m) {
+    const parts = [m?.hint || ""];
+    if (tab === "states" && current.rep.boards.statesNote) parts.push(current.rep.boards.statesNote);
+    return parts.filter(Boolean).join(" ");
+  }
+
+  // Re-render the leaderboard only (keeps focus on the control that changed it).
+  function renderBoard() {
+    const m = current.rep.boards.modes.find((x) => x.id === mode);
+    pop.querySelectorAll("[data-tab]").forEach((b) => {
+      const on = b.dataset.tab === tab;
+      b.setAttribute("aria-selected", String(on));
+      b.tabIndex = on ? 0 : -1;
+    });
+    pop.querySelectorAll("[data-mode]").forEach((b) => b.setAttribute("aria-pressed", String(b.dataset.mode === mode)));
+    const hint = pop.querySelector(".yr-hint");
+    if (hint) hint.textContent = hintText(m);
+    const board = pop.querySelector("#yr-board");
+    if (board) {
+      board.setAttribute("aria-labelledby", `yr-tab-${tab}`);
+      board.innerHTML = boardHtml(m?.[tab]);
+    }
+  }
+
+  function open(key, btn) {
+    const rep = build(key);
+    if (!rep) return;
+    if (current && current.btn !== btn) current.btn.setAttribute("aria-expanded", "false");
+    if (!current || current.key !== key) {
+      expanded = false;
+      mode = "abs"; // each report opens on its main ranking; the States / Metros tab is remembered
+    }
+    current = { key, btn, rep };
+    for (const b of buttons()) b.classList.toggle("open", b === btn);
+    btn.setAttribute("aria-expanded", "true");
+    pop.setAttribute("aria-labelledby", "yr-title");
+    render();
+    pop.hidden = false;
+    pop.scrollTop = 0;
+    position();
+    // Keep the anchor visible when the bar has scrolled (narrow screens).
+    btn.scrollIntoView?.({ block: "nearest", inline: "nearest" });
+    pop.focus({ preventScroll: true });
+  }
+
+  function close(restoreFocus = true) {
+    if (!current) return;
+    const { btn } = current;
+    btn.setAttribute("aria-expanded", "false");
+    btn.classList.remove("open");
+    current = null;
+    pop.hidden = true;
+    pop.innerHTML = "";
+    if (restoreFocus && document.contains(btn)) btn.focus();
+  }
+
+  bar.addEventListener("click", (e) => {
+    const btn = e.target.closest("[data-report]");
+    if (!btn) return;
+    if (current?.btn === btn) close();
+    else open(btn.dataset.report, btn);
+  });
+
+  pop.addEventListener("click", (e) => {
+    const t = e.target.closest("button");
+    if (!t || !current) return;
+    if (t.classList.contains("yr-close")) return close();
+    if (t.dataset.tab) {
+      tab = t.dataset.tab;
+      return renderBoard();
+    }
+    if (t.dataset.mode) {
+      mode = t.dataset.mode;
+      return renderBoard();
+    }
+    if (t.hasAttribute("data-more")) {
+      expanded = !expanded;
+      const bars = pop.querySelector(".yr-bars");
+      if (bars) bars.innerHTML = barsHtml(current.rep.breakdown, expanded);
+      pop.querySelector("[data-more]")?.focus();
+      return;
+    }
+    if (t.dataset.advisor) {
+      const app = advisorApp();
+      const params = { id: t.dataset.advisor, ...(t.dataset.industry ? { industry: t.dataset.industry } : {}) };
+      close(false);
+      return app?.setMode("advisor", params);
+    }
+    if (t.dataset.lens) {
+      const id = t.dataset.lens;
+      close();
+      return opts.onLens?.(id);
+    }
+    if (t.dataset.kind === "state") {
+      close(false);
+      return opts.onState?.(Number(t.dataset.ref));
+    }
+    if (t.dataset.kind === "city") {
+      const city = cityById.get(t.dataset.ref);
+      if (!city) return close();
+      close(false);
+      return opts.onCity?.(city);
+    }
+  });
+
+  // The report is a non-modal popover that logically follows its stat button: Shift+Tab from its first control
+  // goes back to the button, Tab past its last control closes it and moves on to whatever follows the button.
+  const FOCUSABLE = "button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex='-1'])";
+  const visible = (el) => el.getClientRects().length > 0 && !el.closest("[hidden]");
+  pop.addEventListener("keydown", (e) => {
+    if (e.key !== "Tab" || e.altKey || e.ctrlKey || e.metaKey || !current) return;
+    const inside = [...pop.querySelectorAll(FOCUSABLE)].filter(visible);
+    const first = inside[0], last = inside.at(-1);
+    if (e.shiftKey && (e.target === pop || e.target === first)) {
+      e.preventDefault();
+      current.btn.focus();
+    } else if (!e.shiftKey && (e.target === last || !inside.length)) {
+      const all = [...document.querySelectorAll(FOCUSABLE)].filter((el) => visible(el) && !pop.contains(el));
+      const next = all[all.indexOf(current.btn) + 1];
+      e.preventDefault();
+      close(!next);
+      next?.focus();
+    }
+  });
+  // From the button, Tab goes into the open report rather than to the next stat.
+  bar.addEventListener("keydown", (e) => {
+    if (e.key !== "Tab" || e.shiftKey || e.altKey || e.ctrlKey || e.metaKey || !current || e.target !== current.btn) return;
+    const first = [...pop.querySelectorAll(FOCUSABLE)].find(visible);
+    if (!first) return;
+    e.preventDefault();
+    first.focus();
+  });
+  // Focus moving anywhere else (search via "/" or Cmd+K, the share button, Tab elsewhere) closes the report, so
+  // only one popover is ever open.
+  document.addEventListener("focusin", (e) => {
+    if (current && !pop.contains(e.target) && e.target !== current.btn) close(false);
+  });
+
+  // Tabs: arrow keys move between them (WAI-ARIA tabs pattern).
+  pop.addEventListener("keydown", (e) => {
+    const t = e.target.closest?.("[role=tab]");
+    if (!t || !["ArrowLeft", "ArrowRight", "Home", "End"].includes(e.key)) return;
+    const tabs = [...pop.querySelectorAll("[role=tab]:not([disabled])")];
+    let i = tabs.indexOf(t);
+    if (i < 0 || tabs.length < 2) return;
+    i = e.key === "Home" ? 0 : e.key === "End" ? tabs.length - 1 : (i + (e.key === "ArrowRight" ? 1 : -1) + tabs.length) % tabs.length;
+    e.preventDefault();
+    tab = tabs[i].dataset.tab;
+    renderBoard();
+    tabs[i].focus();
+  });
+
+  document.addEventListener("pointerdown", (e) => {
+    if (current && !pop.contains(e.target) && !e.target.closest?.("[data-report]")) close(false);
+  });
+  window.addEventListener("resize", position);
+  bar.addEventListener("scroll", position, { passive: true });
+  document.getElementById("topbar")?.addEventListener("scroll", position, { passive: true });
+
+  return {
+    open(key) {
+      const btn = buttons().find((b) => b.dataset.report === key);
+      if (btn) open(key, btn);
+    },
+    close,
+    toggle(key) {
+      if (current?.key === key) close();
+      else this.open(key);
+    },
+    build,
+    get isOpen() { return !!current; },
+    get key() { return current?.key ?? null; },
+  };
+}
